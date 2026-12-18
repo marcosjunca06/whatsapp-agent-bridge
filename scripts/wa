@@ -1,0 +1,183 @@
+#!/usr/bin/env bash
+# wa - friendly wrapper around wacli for the WhatsApp bridge in this directory.
+#   wa <wacli args>        run any wacli command (store path set, supervisor auto-started,
+#                          --lock-wait 30s added when safe, one retry on transient lock errors)
+#   wa status              supervisor + auth + sync health summary
+#   wa pair <+E164>        phone-code pairing: prints the 8-character code to type on the phone
+#   wa pair-qr             switch to QR pairing and print the QR image paths
+#   wa restart             restart the supervisor (session in store/ is kept)
+#   wa logs [N]            last N lines of the supervisor log (default 50)
+#   wa upgrade [--check]   upgrade wacli to the latest GitHub release (SHA256 verified)
+#   wa help                this help
+set -uo pipefail
+D="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+export WACLI_STORE_DIR="$D/store"   # always this bridge's store
+WACLI="$D/bin/wacli"
+LOCK_WAIT="${WA_LOCK_WAIT:-30s}"
+
+usage() { sed -n '2,11p' "$(readlink -f "${BASH_SOURCE[0]}")" | sed 's/^# \{0,1\}//'; }
+
+sup_pid() {
+  local p
+  if [ -s "$D/supervisor.pid" ]; then
+    p=$(cat "$D/supervisor.pid" 2>/dev/null)
+    if [ -n "$p" ] && kill -0 "$p" 2>/dev/null && tr '\0' ' ' < "/proc/$p/cmdline" 2>/dev/null | grep -q supervisor.py; then echo "$p"; return 0; fi
+  fi
+  pgrep -f "$D/supervisor.py" 2>/dev/null | head -1
+}
+
+ensure() { [ -n "$(sup_pid)" ] || "$D/ensure-running.sh" >/dev/null 2>&1 || true; }
+
+# Decide whether appending --lock-wait is safe for these args.
+lockwait_ok() {
+  case "${1:-}" in ""|help|completion|docs|version) return 1;; esac
+  local a
+  for a in "$@"; do
+    case "$a" in -h|--help|--help=*|-v|--version|--version=*|--lock-wait|--lock-wait=*) return 1;; esac
+  done
+  "$WACLI" --help 2>/dev/null | grep -q -- '--lock-wait' || return 1
+  return 0
+}
+
+is_lock_err() { grep -qiE 'store (is )?locked|store lock|resource temporarily unavailable|database is locked' "$1"; }
+
+run_wacli() {
+  local -a args=("$@")
+  if lockwait_ok "$@"; then args+=(--lock-wait "$LOCK_WAIT"); fi
+  local err rc
+  err=$(mktemp)
+  "$WACLI" "${args[@]}" 2> >(tee "$err" >&2)
+  rc=$?
+  wait
+  if [ $rc -ne 0 ] && is_lock_err "$err"; then
+    echo "wa: transient store lock, retrying once..." >&2
+    sleep 3
+    "$WACLI" "${args[@]}"
+    rc=$?
+  fi
+  rm -f "$err"
+  return $rc
+}
+
+cmd_status() {
+  ensure
+  local p; p=$(sup_pid)
+  echo "bridge dir:   $D"
+  if [ -n "$p" ]; then echo "supervisor:   running (pid $p)"; else echo "supervisor:   NOT running (run $D/ensure-running.sh)"; fi
+  echo "wacli:        $("$WACLI" --version 2>/dev/null || echo missing)"
+  echo "status.txt:   $(head -1 "$D/status.txt" 2>/dev/null || echo n/a)  ($(sed -n 2p "$D/status.txt" 2>/dev/null))"
+  echo "auth:         $("$WACLI" auth status --lock-wait "$LOCK_WAIT" 2>&1 | sed -E 's/[0-9]{6,}/<redacted>/g')"
+  if [ -f "$D/health.json" ]; then
+    python3 - "$D/health.json" <<'PY' 2>/dev/null || true
+import json, sys
+h = json.load(open(sys.argv[1]))
+u = h.get("uptime_s") or 0
+print("health:       state=%s mode=%s child_pid=%s uptime=%dh%02dm" % (h.get("state"), h.get("mode"), h.get("child_pid"), u // 3600, (u % 3600) // 60))
+print("              last_connected=%s last_disconnected=%s reconnects=%s failures=%s" % (
+    h.get("last_connected_at"), h.get("last_disconnected_at"), h.get("reconnect_count"), h.get("consecutive_failures")))
+PY
+  fi
+  local sh; sh=$("$WACLI" sync health --json 2>/dev/null)
+  if [ -n "$sh" ]; then echo "sync health:  $(echo "$sh" | tr -d '\n' | cut -c1-300)"; fi
+  local dj; dj=$("$WACLI" doctor --json 2>/dev/null)
+  if [ -n "$dj" ]; then
+    echo "$dj" | python3 -c '
+import json, sys
+d = json.load(sys.stdin); d = d.get("data", d)
+st = d.get("store") or {}
+parts = ["%s=%s" % (k, st[k]) for k in ("messages", "chats", "contacts", "groups", "last_activity_at") if k in st]
+parts.append("session_revoked=%s" % d.get("session_revoked"))
+print("store:        " + " ".join(parts))' 2>/dev/null || true
+  fi
+  for f in qr.png pairing_code.txt; do [ -e "$D/$f" ] && echo "pairing:      $D/$f exists"; done
+  return 0
+}
+
+cmd_pair() {
+  local num="${1:-}"
+  if ! [[ "$num" =~ ^\+[0-9]{7,15}$ ]]; then echo "usage: wa pair +<countrycode><number>" >&2; exit 1; fi
+  if "$WACLI" auth status --lock-wait "$LOCK_WAIT" 2>/dev/null | grep -q '^Authenticated'; then
+    echo "Already authenticated/linked. Nothing to pair. (Use 'wa status' to check.)"; exit 0
+  fi
+  "$D/pair-phone.sh" "$num"
+  local rc=$?
+  if [ $rc -eq 0 ]; then
+    cat <<EOF
+
+On the phone with this WhatsApp account:
+  WhatsApp > Settings > Linked devices > Link a device > "Link with phone number instead"
+  Type the 8-character code above (valid for a few minutes).
+Then run: $D/wa status
+EOF
+  fi
+  return $rc
+}
+
+cmd_pair_qr() {
+  if "$WACLI" auth status --lock-wait "$LOCK_WAIT" 2>/dev/null | grep -q '^Authenticated'; then
+    echo "Already authenticated/linked. Nothing to pair."; exit 0
+  fi
+  rm -f "$D/pair_phone.txt"   # leave phone-code mode -> supervisor falls back to QR
+  ensure
+  echo "Waiting for a QR code..."
+  for i in $(seq 1 40); do
+    if [ -s "$D/qr.png" ] && [ "$(head -1 "$D/status.txt" 2>/dev/null)" = "WAITING_FOR_QR_SCAN" ]; then break; fi
+    sleep 1
+  done
+  if [ -s "$D/qr.png" ]; then
+    echo "QR image (scan in WhatsApp > Linked devices > Link a device): $D/qr.png"
+    echo "Same QR as a link, scannable with the phone camera:           $D/qr_camera.png"
+    echo "The QR rotates about every 20 s; re-open the image if it expired."
+  else
+    echo "No QR yet; check: $D/wa logs"; exit 1
+  fi
+}
+
+cmd_logs() { tail -n "${1:-50}" "$D/logs/supervisor.log" 2>/dev/null || echo "no log yet"; }
+
+detect_arch() {
+  case "$(uname -m)" in x86_64|amd64) echo amd64;; aarch64|arm64) echo arm64;; *) echo "";; esac
+}
+
+cmd_upgrade() {
+  local check=0; [ "${1:-}" = "--check" ] && check=1
+  local arch; arch=$(detect_arch); [ -n "$arch" ] || { echo "unsupported arch $(uname -m)"; exit 1; }
+  local cur latest; cur=$("$WACLI" --version 2>/dev/null | awk '{print $2}')
+  latest=$(curl -fsSL https://api.github.com/repos/openclaw/wacli/releases/latest | python3 -c 'import json,sys;print(json.load(sys.stdin)["tag_name"])') || { echo "could not query latest release"; exit 1; }
+  latest=${latest#v}
+  echo "installed: ${cur:-none}   latest: $latest"
+  if [ "$cur" = "$latest" ]; then echo "already up to date"; exit 0; fi
+  [ $check -eq 1 ] && exit 0
+  local t; t=$(mktemp -d)
+  local name="wacli_${latest}_linux_${arch}.tar.gz"
+  local base="https://github.com/openclaw/wacli/releases/download/v${latest}"
+  if ! curl -fsSL -o "$t/$name" "$base/$name" || ! curl -fsSL -o "$t/checksums.txt" "$base/checksums.txt"; then
+    echo "download failed"; rm -rf "$t"; exit 1; fi
+  if ! (cd "$t" && grep " $name\$" checksums.txt | sha256sum -c - >/dev/null); then
+    echo "checksum verification FAILED; not upgrading"; rm -rf "$t"; exit 1; fi
+  echo "checksum OK"
+  tar -xzf "$t/$name" -C "$t" || { echo "extract failed"; rm -rf "$t"; exit 1; }
+  "$t/wacli" --version >/dev/null || { echo "new binary does not run"; rm -rf "$t"; exit 1; }
+  "$D/restart.sh" --stop >/dev/null 2>&1
+  cp -p "$WACLI" "$D/bin/wacli.prev" 2>/dev/null || true
+  install -m 755 "$t/wacli" "$D/bin/wacli.new" && mv -f "$D/bin/wacli.new" "$WACLI"
+  rm -rf "$t"
+  "$D/ensure-running.sh"
+  sleep 6
+  if "$WACLI" auth status --lock-wait "$LOCK_WAIT" 2>/dev/null | grep -q '^Authenticated' || [ -z "$cur" ]; then
+    echo "upgraded to $("$WACLI" --version)"; rm -f "$D/bin/wacli.prev"
+  else
+    echo "warning: auth status is not 'Authenticated' after upgrade; check 'wa status'. Previous binary kept at $D/bin/wacli.prev"
+  fi
+}
+
+case "${1:-}" in
+  status)   cmd_status;;
+  pair)     shift; cmd_pair "${1:-}";;
+  pair-qr)  cmd_pair_qr;;
+  restart)  "$D/restart.sh";;
+  logs)     shift; cmd_logs "${1:-50}";;
+  upgrade)  shift; cmd_upgrade "${1:-}";;
+  help|--wa-help) usage;;
+  *)        ensure; run_wacli "$@";;
+esac

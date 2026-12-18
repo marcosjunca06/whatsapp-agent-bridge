@@ -1,0 +1,16 @@
+store/
+logs/
+venv/
+bin/
+*.db
+*.db-*
+qr.png
+qr_camera.png
+qr.txt
+pairing_code.txt
+pair_phone.txt
+status.txt
+health.json
+supervisor.pid
+.supervisor.lock
+__pycache__/
