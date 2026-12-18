@@ -8,6 +8,8 @@
 #   wa restart             restart the supervisor (session in store/ is kept)
 #   wa logs [N]            last N lines of the supervisor log (default 50)
 #   wa upgrade [--check]   upgrade wacli to the latest GitHub release (SHA256 verified)
+#   wa fast <cmd> [...]    instant read-only DB queries: chats | messages | search | contacts | stats | resolve
+#   wa mcp                 run the local MCP server (stdio JSON-RPC) for MCP clients
 #   wa help                this help
 set -uo pipefail
 D="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
@@ -178,6 +180,8 @@ case "${1:-}" in
   restart)  "$D/restart.sh";;
   logs)     shift; cmd_logs "${1:-50}";;
   upgrade)  shift; cmd_upgrade "${1:-}";;
+  fast)     shift; PY="$D/venv/bin/python"; [ -x "$PY" ] || PY=python3; WHATSAPP_DIR="$D" exec "$PY" -S "$D/store_db.py" "$@";;
+  mcp)      PY="$D/venv/bin/python"; [ -x "$PY" ] || PY=python3; ensure >&2; WHATSAPP_DIR="$D" exec "$PY" "$D/mcp_server.py";;
   help|--wa-help) usage;;
   *)        ensure; run_wacli "$@";;
 esac

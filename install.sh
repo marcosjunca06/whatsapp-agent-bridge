@@ -55,13 +55,24 @@ SRC=""
 if [ -n "${BASH_SOURCE[0]:-}" ] && [ -f "$(dirname "${BASH_SOURCE[0]}")/scripts/supervisor.py" ]; then
   SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/scripts"
 fi
-for f in supervisor.py wa ensure-running.sh restart.sh pair-phone.sh; do
+for f in supervisor.py wa ensure-running.sh restart.sh pair-phone.sh store_db.py mcp_server.py webhooks.py; do
   if [ -n "$SRC" ]; then cp "$SRC/$f" "$D/$f.new"
   else curl -fsSL -o "$D/$f.new" "$RAW/scripts/$f" || die "could not download scripts/$f"; fi
-  head -1 "$D/$f.new" | grep -q '^#!' || die "scripts/$f looks invalid"
+  case "$f" in
+    *.py) head -3 "$D/$f.new" | grep -q '"""' || die "scripts/$f looks invalid";;
+    *)    head -1 "$D/$f.new" | grep -q '^#!' || die "scripts/$f looks invalid";;
+  esac
   chmod 755 "$D/$f.new"; mv -f "$D/$f.new" "$D/$f"
 done
 say "==> Scripts installed"
+if [ -n "$SRC" ]; then cp "$(dirname "$SRC")/SKILL.md" "$D/SKILL.md.new"
+else curl -fsSL -o "$D/SKILL.md.new" "$RAW/SKILL.md" || die "could not download SKILL.md"; fi
+mv -f "$D/SKILL.md.new" "$D/SKILL.md"
+
+# If the supervisor is already running, restart it so updated code takes effect (session is kept).
+if [ "${WA_NO_START:-0}" != 1 ] && [ -x "$D/restart.sh" ] && pgrep -f "$D/supervisor.py" >/dev/null 2>&1; then
+  "$D/restart.sh" >/dev/null 2>&1 || true
+fi
 
 # --- python venv with segno (QR images) ---
 if [ ! -x "$D/venv/bin/python" ]; then
@@ -103,6 +114,11 @@ Done. Bridge directory: $D
   $D/wa pair +<E164>      link with an 8-character phone code (e.g. $D/wa pair +34600000000)
   $D/wa pair-qr           link by QR (images: $D/qr.png, $D/qr_camera.png)
   $D/wa chats list        list chats        $D/wa help   all wrapper commands
+  $D/wa fast chats        instant read-only queries (also: messages, search, contacts, stats)
 Status file: $D/status.txt   Log: $D/logs/supervisor.log
+Agent guide: $D/SKILL.md
+
+MCP client config (Claude Code, Cursor, Codex, ...):
+  {"mcpServers": {"whatsapp": {"command": "$D/wa", "args": ["mcp"]}}}
 EOF
 if [ "${WA_NO_START:-0}" != 1 ]; then "$D/wa" status || true; fi

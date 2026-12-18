@@ -15,6 +15,12 @@ Environment override: WHATSAPP_DIR (bridge dir). The store is always <dir>/store
 """
 import datetime, fcntl, json, os, re, signal, subprocess, sys, threading, time
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+try:
+    import webhooks
+except Exception:  # optional component
+    webhooks = None
+
 D = os.environ.get("WHATSAPP_DIR") or os.path.dirname(os.path.abspath(__file__))
 STORE = os.path.join(D, "store")  # always the bridge store; never inherit a stray WACLI_STORE_DIR
 WACLI = os.path.join(D, "bin", "wacli")
@@ -218,6 +224,33 @@ def interruptible_sleep(secs):
         time.sleep(0.5)
 
 
+
+def webhook_manager(stop_evt):
+    """Start/stop the optional webhook watcher when configuration appears or disappears.
+    Idle when unconfigured: only checks for webhooks.json / env vars every 15 s."""
+    watcher = None
+    snapshot = None
+    while not stop_evt.is_set() and not stopping:
+        try:
+            cfg = webhooks.load_config(D)
+            snap = json.dumps(cfg, sort_keys=True) if cfg else None
+            if snap != snapshot:
+                if watcher is not None:
+                    watcher.stop_flag.set(); watcher = None
+                    log("webhooks: configuration removed or changed")
+                if cfg:
+                    ev = threading.Event()
+                    watcher = webhooks.Watcher(D, cfg, log=log, stop_event=ev)
+                    watcher.stop_flag = ev
+                    watcher.start()
+                snapshot = snap
+        except Exception as e:
+            log("webhooks: manager error: %s" % e)
+        stop_evt.wait(15)
+    if watcher is not None:
+        watcher.stop_flag.set()
+
+
 def main():
     os.makedirs(os.path.join(D, "logs"), exist_ok=True)
     os.makedirs(STORE, exist_ok=True)
@@ -235,6 +268,9 @@ def main():
     signal.signal(signal.SIGINT, on_term)
     state["started_at"] = now()
     log("supervisor started pid=%d" % os.getpid())
+    wh_stop = threading.Event()
+    if webhooks is not None:
+        threading.Thread(target=webhook_manager, args=(wh_stop,), daemon=True, name="wa-webhook-manager").start()
     backoff = BACKOFF_MIN
     while not stopping:
         a = authed()
@@ -267,6 +303,7 @@ def main():
                 run(["auth", "--qr-format", "text", "--follow", "--idle-exit", "5m"], "qr")
             if not stopping:
                 interruptible_sleep(3)
+    wh_stop.set()
     log("supervisor stopping")
     set_state("STOPPED")
     try:
